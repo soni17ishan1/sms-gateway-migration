@@ -175,16 +175,19 @@ no limit on retries, it just keeps trying until a probe batch succeeds.
 
 ![Future async retry via SQS and Lambda](docs/images/future-async-retry.svg)
 
-Today, a failure falls back *synchronously, in the same request* (Infobip → Twilio) and if that
-also fails, the caller just gets an error — nothing durable is kept. A natural next step: on a
-final send failure, push the message to a **per-provider SQS queue**
-(`twilio-retry-queue` / `infobip-retry-queue`) instead of just failing, with a **Lambda per queue**
-that consumes messages and retries sending through that provider on its own schedule (SQS
-visibility timeout as backoff, a DLQ + alert after N attempts).
+The queues are named for the provider that will *send*, not the one that failed — each queue is
+the other provider's async fallback:
 
-This directly addresses two of the Cons above: it gives the system a durable buffer against
-*both* providers being briefly unavailable at once (no message is dropped, just delayed), and the
-DLQ turns "silently absorbed by fallback" into "explicitly alerted after real exhaustion."
+- **Twilio send fails** (the primary path today has no breaker or fallback at all) → message goes
+  to `infobip-fallback-queue` → a Lambda consumes it and sends via Infobip.
+- **Infobip fails, and the existing synchronous circuit-breaker fallback to Twilio also fails in
+  the same request** → message goes to `twilio-fallback-queue` → a Lambda consumes it and sends
+  via Twilio, on its own schedule (SQS visibility timeout as backoff, a DLQ + alert after N
+  attempts).
+
+This is a durable, cross-provider version of the same fallback idea already used synchronously —
+just extended to cover the case both providers fail at once, and to finally give the Twilio-primary
+path (currently a documented Con: no breaker, no fallback) a safety net too.
 
 It would also add real complexity worth weighing before building it:
 
