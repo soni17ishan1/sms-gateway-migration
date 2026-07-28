@@ -170,3 +170,30 @@ no limit on retries, it just keeps trying until a probe batch succeeds.
   its own, so a Twilio outage during the migration is a single point of failure.
 - **No replay/backfill** — rolling back to 0% doesn't retroactively fix or resend messages that
   already went out through a misbehaving Infobip during a bad window.
+
+## Future enhancement: async retry via SQS + Lambda
+
+![Future async retry via SQS and Lambda](docs/images/future-async-retry.svg)
+
+Today, a failure falls back *synchronously, in the same request* (Infobip → Twilio) and if that
+also fails, the caller just gets an error — nothing durable is kept. A natural next step: on a
+final send failure, push the message to a **per-provider SQS queue**
+(`twilio-retry-queue` / `infobip-retry-queue`) instead of just failing, with a **Lambda per queue**
+that consumes messages and retries sending through that provider on its own schedule (SQS
+visibility timeout as backoff, a DLQ + alert after N attempts).
+
+This directly addresses two of the Cons above: it gives the system a durable buffer against
+*both* providers being briefly unavailable at once (no message is dropped, just delayed), and the
+DLQ turns "silently absorbed by fallback" into "explicitly alerted after real exhaustion."
+
+It would also add real complexity worth weighing before building it:
+
+- **Ordering isn't guaranteed** on a standard SQS queue — a FIFO queue would be needed if message
+  order ever matters (e.g. multi-part messages), at a throughput/cost cost.
+- **At-least-once delivery** means a Lambda retry could double-send unless sends are made
+  idempotent (e.g. a dedup key on the original request).
+- **The API contract changes** — "accepted" and "actually sent" are no longer the same moment, so
+  callers who need delivery confirmation would need a status-lookup or webhook, not just the
+  current synchronous response.
+- **Two more queues and two more Lambdas to operate** — depth, age, and DLQ alerting for each,
+  on top of the circuit breaker's own metrics.
