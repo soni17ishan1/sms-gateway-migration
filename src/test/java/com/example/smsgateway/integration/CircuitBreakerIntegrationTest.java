@@ -69,8 +69,15 @@ class CircuitBreakerIntegrationTest {
     void resetStubs() {
         // The Spring context (and its CircuitBreakerRegistry singleton) is shared across
         // test methods in this class, so the breaker's state otherwise leaks between tests.
-        // Reset it to CLOSED before each test so every test starts from a known state.
-        circuitBreakerRegistry.circuitBreaker("infobipCircuitBreaker").reset();
+        // Use transitionToClosedState() rather than reset(): both clear counters and force
+        // CLOSED, but only transitionToClosedState() routes through resilience4j's internal
+        // stateTransition() helper, which invokes preTransitionHook() on whatever state the
+        // breaker is currently in. That matters because OpenState.preTransitionHook() is what
+        // cancels a pending scheduled auto-transition-to-half-open task; reset() bypasses it,
+        // so a still-live scheduled task from a previous test (if it left the breaker OPEN)
+        // could fire mid-test here. transitionToClosedState() cancels it first, giving genuine
+        // isolation between test methods instead of a coincidentally-timing-benign one.
+        circuitBreakerRegistry.circuitBreaker("infobipCircuitBreaker").transitionToClosedState();
 
         twilioMock.resetAll();
         infobipMock.resetAll();
