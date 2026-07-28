@@ -202,6 +202,78 @@ instead, which correctly cancels any pending scheduled transition. This is exact
 subtlety that justifies leaning on a well-exercised library instead of hand-rolling the state
 machine.
 
+### Count-based failure tracking vs. time-based recovery — two different clocks, on purpose
+
+`sliding-window-type: COUNT_BASED` means the breaker's failure rate is computed over the *last N
+calls*, not the *last N seconds*. There is no time decay on that count — a failure from an hour
+ago counts exactly as much as a failure from one second ago, as long as it's still within the
+last `sliding-window-size` calls. That surprises people the first time they hit it, so it's worth
+being explicit: **this project deliberately uses two separate "clocks," not one**, and conflating
+them is the most common way to misread circuit-breaker behavior:
+
+1. **"Is the provider healthy?"** — answered by call *outcomes*, tracked by count
+   (`sliding-window-size`, `minimum-number-of-calls`, `failure-rate-threshold`). This clock only
+   moves when a real call happens.
+2. **"How long do we back off before checking again?"** — answered by wall-clock time
+   (`wait-duration-in-open-state`), running on its own scheduled timer once the breaker opens,
+   completely independent of whether any calls arrive.
+
+**Why not just one clock?** Two designs that collapse this into a single mechanism both have real
+problems:
+
+- **Pure time-based window** (bucket failures into "last N seconds" instead of "last N calls").
+  For steady, high-QPS production traffic this works well — but for anything bursty or low-volume
+  (a curl-driven demo, or a real integration that only sends a handful of messages a minute), the
+  window can go long stretches without enough samples to ever compute a meaningful rate. The
+  breaker effectively stops functioning during quiet periods, and a real outage that happens to
+  fall in a quiet period could go undetected far longer than `wait-duration-in-open-state` would
+  ever leave a healthy provider blocked.
+- **Count-based window with *no* independent recovery timer** (i.e.
+  `automatic-transition-from-open-to-half-open-enabled: false`). The breaker still un-blocks
+  correctly eventually, but only gets re-evaluated *when the next call happens to arrive* — so on
+  a quiet integration, the breaker's reported state can sit at `OPEN` well past
+  `wait-duration-in-open-state`, understating recovery to anyone watching
+  `/actuator/circuitbreakers`, and the very first customer to send a message after a long gap eats
+  the one call that finally triggers re-evaluation.
+
+Combining count-based failure evidence with a wall-clock recovery timer avoids both problems:
+failure detection isn't diluted by picking an arbitrary calendar window, and recovery isn't
+gated on traffic happening to arrive at the right moment. This is also simpler to reason about
+than a hand-rolled alternative like "reset the failure counter every wall-clock hour" — that
+approach (close to what a first intuition reaches for) ties health *evidence* to an arbitrary
+clock boundary: a burst of failures split across two reset-hour windows could dodge a threshold
+that a true last-N-calls view would have caught, and a genuinely recovered provider still has to
+wait for the top of the hour rather than being probed as soon as the wait duration elapses.
+
+### `CLOSED` → `OPEN` → `HALF_OPEN`, worked example
+
+This is the exact sequence `./scripts/demo.sh` produces — run it yourself to watch it live, or
+follow the real captured output below (`sliding-window-size: 10`, `minimum-number-of-calls: 5`,
+`failure-rate-threshold: 50%`, `wait-duration-in-open-state: 10s`,
+`permitted-number-of-calls-in-half-open-state: 3`):
+
+| Step | What happens | Buffered calls | Failed | Failure rate | State after |
+|---|---|---|---|---|---|
+| Baseline traffic (chaos off) | 2 messages bucketed to Infobip, both succeed | 2 | 0 | n/a (below `minimum-number-of-calls`) | `CLOSED` |
+| Chaos enabled, then 3 more Infobip-bucketed sends | All 3 fail (stub returns 500); window now has 5 buffered calls (2 old successes + 3 new failures) — `minimum-number-of-calls` reached, 3/5 = 60% ≥ 50% threshold | 5 | 3 | **60%** | trips to **`OPEN`** |
+| A 4th forced-Infobip send, same burst | Breaker is already `OPEN` — the call is rejected immediately (`CallNotPermittedException`) *without ever calling Infobip*, and falls back to Twilio like every other rejected/failed call | 5 (unchanged — rejected calls don't enter the window) | 3 | 60% | `OPEN` |
+| Chaos disabled | No effect by itself — the breaker doesn't know Infobip recovered until it actually probes it | 5 | 3 | 60% | still `OPEN` |
+| Wait 11s (`wait-duration-in-open-state` is 10s) | Nothing sent — the scheduled timer fires on its own | 5 | 3 | 60% | auto-transitions to **`HALF_OPEN`** |
+| 3 recovery sends to Infobip | Exactly `permitted-number-of-calls-in-half-open-state` (3) probe calls let through; Infobip is healthy again (chaos off) so all 3 succeed → 0% failure rate for the probe batch | 0 (ring buffer reset on close) | 0 | `-1.0%` (resilience4j's "no data" sentinel) | closes to **`CLOSED`** |
+
+Two things worth noticing in that table: rejected calls (the 4th forced send) never touch the
+failure-rate calculation at all — only calls that actually reached Infobip count as evidence, one
+way or the other — and the transition out of `OPEN` never waited on a request; it happened on the
+breaker's own schedule the moment 10 seconds had passed, exactly as
+"[Count-based failure tracking vs. time-based recovery](#count-based-failure-tracking-vs-time-based-recovery--two-different-clocks-on-purpose)"
+above describes.
+
+If the 3 probe calls in `HALF_OPEN` had instead failed (e.g., chaos was still on, or Infobip was
+still genuinely unhealthy), the breaker would have gone straight back to `OPEN` and started
+another 10-second wait — it doesn't require a fixed number of failed recovery attempts before
+giving up; it just keeps retrying on that same wait-duration cadence until a probe batch
+actually succeeds.
+
 ## Trade-offs
 
 - **Hand-rolled flag vs. a real flag SDK (LaunchDarkly, etc.).** The spec explicitly asked for
