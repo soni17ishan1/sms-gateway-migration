@@ -20,7 +20,7 @@ java -jar target/sms-gateway-migration-0.1.0.jar
 
 ## How a message flows
 
-![Data flow diagram](docs/images/data-flow-diagram.svg)
+![Data flow diagram](docs/images/data-flow-diagram.png)
 
 1. `POST /api/v1/messages` → `MessageController` → `MessageSendingService`.
 2. **Flag decision:** `MigrationFlagService` hashes the destination number into a bucket
@@ -54,14 +54,7 @@ Spring's AOP proxy if this were annotation-based, skipping the breaker with no e
 
 ## Circuit breaker states
 
-```mermaid
-stateDiagram-v2
-    [*] --> CLOSED
-    CLOSED --> OPEN: failure rate >= 50%<br/>(after 5+ calls)
-    OPEN --> HALF_OPEN: wait 10s elapses<br/>(automatic, no call needed)
-    HALF_OPEN --> CLOSED: probe batch (3 calls)<br/>all succeed
-    HALF_OPEN --> OPEN: any probe fails
-```
+![Circuit breaker states](docs/images/circuit-breaker-states.png)
 
 | State | Enters when | While in this state | Exits when |
 |---|---|---|---|
@@ -173,7 +166,7 @@ no limit on retries, it just keeps trying until a probe batch succeeds.
 
 ## Future enhancement: async retry via SQS + Lambda
 
-![Future async retry via SQS and Lambda](docs/images/future-async-retry.svg)
+![Future async retry via SQS and Lambda](docs/images/future-async-retry.png)
 
 The queues are named for the provider that will *send*, not the one that failed — each queue is
 the other provider's async fallback:
