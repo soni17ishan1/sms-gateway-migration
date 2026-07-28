@@ -30,6 +30,7 @@ class MessageSendingServiceTest {
     private TwilioClient twilioClient;
     private InfobipClient infobipClient;
     private MessagingMetrics metrics;
+    private SimpleMeterRegistry meterRegistry;
     private CircuitBreakerRegistry circuitBreakerRegistry;
 
     @BeforeEach
@@ -37,7 +38,8 @@ class MessageSendingServiceTest {
         flagService = mock(MigrationFlagService.class);
         twilioClient = mock(TwilioClient.class);
         infobipClient = mock(InfobipClient.class);
-        metrics = new MessagingMetrics(new SimpleMeterRegistry());
+        meterRegistry = new SimpleMeterRegistry();
+        metrics = new MessagingMetrics(meterRegistry);
 
         CircuitBreakerConfig config = CircuitBreakerConfig.custom()
                 .slidingWindowSize(2)
@@ -87,6 +89,8 @@ class MessageSendingServiceTest {
 
         assertThat(result.provider()).isEqualTo("TWILIO");
         verify(twilioClient).send(any());
+        assertThat(meterRegistry.counter("sms.fallback.count", "from", "INFOBIP", "to", "TWILIO").count())
+                .isEqualTo(1.0);
     }
 
     @Test
