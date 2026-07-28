@@ -52,13 +52,27 @@ java -jar target/sms-gateway-migration-0.1.0.jar
 orchestrator calls a sibling method on `this`; that self-invocation would silently bypass
 Spring's AOP proxy if this were annotation-based, skipping the breaker with no error.
 
-## The three states
+## Circuit breaker states
 
-| State | Meaning | What happens to calls |
-|---|---|---|
-| `CLOSED` | Normal — provider looks healthy | Calls go through to Infobip |
-| `OPEN` | Tripped — too many recent failures | Rejected instantly (no call to Infobip), fall back to Twilio |
-| `HALF_OPEN` | Probing — wait time elapsed, testing recovery | A few calls let through as probes; success → `CLOSED`, failure → `OPEN` again |
+```mermaid
+stateDiagram-v2
+    [*] --> CLOSED
+    CLOSED --> OPEN: failure rate >= 50%<br/>(after 5+ calls)
+    OPEN --> HALF_OPEN: wait 10s elapses<br/>(automatic, no call needed)
+    HALF_OPEN --> CLOSED: probe batch (3 calls)<br/>all succeed
+    HALF_OPEN --> OPEN: any probe fails
+```
+
+| State | Enters when | While in this state | Exits when |
+|---|---|---|---|
+| `CLOSED` | Default at startup, or a probe batch in `HALF_OPEN` all succeeds | Every call goes to Infobip normally; each outcome (success/failure) is recorded into the last-10-calls window | Failure rate ≥ 50% once at least 5 calls are recorded → `OPEN` |
+| `OPEN` | `CLOSED` trips, or a `HALF_OPEN` probe fails | Every call is rejected instantly (`CallNotPermittedException`) — Infobip is never actually contacted — and falls back to Twilio | `wait-duration-in-open-state` (10s) elapses — on its own scheduled timer, no call required → `HALF_OPEN` |
+| `HALF_OPEN` | `OPEN`'s wait duration elapses | Exactly `permitted-number-of-calls-in-half-open-state` (3) calls are let through as real probes against Infobip; anything beyond that count is still rejected until the probe batch resolves | All 3 probes succeed → `CLOSED` (window resets). Any probe fails → back to `OPEN`, new 10s wait starts |
+
+The two things people most often get wrong: **rejected calls in `OPEN` never touch Infobip at
+all** (the breaker short-circuits before any HTTP call is attempted), and **the `OPEN → HALF_OPEN`
+transition doesn't wait for traffic** — it's a real timer, so the breaker can recover while
+nobody's sending anything.
 
 ## Configuration
 
@@ -125,17 +139,34 @@ no limit on retries, it just keeps trying until a probe batch succeeds.
 - **Fallback, not retry-then-fallback** — lower latency and simpler behavior, at the cost of
   falling back a bit more eagerly on transient blips.
 
-## Pros
+## Pros of this migration strategy
 
-- Proven by integration tests over real HTTP, not just mocks.
-- Fully offline, no credentials needed.
-- Resilience tuning is config, not code.
-- Observability (logs, MDC, metrics) built in from the start.
+- **Blast-radius control** — a bad Infobip integration only affects the rollout percentage's
+  slice of traffic; dial it back to 0% instantly, no deploy needed.
+- **Real-traffic validation before full cutover** — the new provider gets exercised under actual
+  production load and number patterns, not just synthetic pre-launch tests.
+- **Self-healing during the transition** — the circuit breaker turns a flaky Infobip into "still
+  on Twilio," not a customer-facing outage.
+- **No mid-investigation flip-flopping** — sticky bucketing keeps a given number on one provider,
+  so support/debugging isn't chasing a number that silently switched providers.
+- **Decoupled from release cycles** — the rollout percentage is an operational dial, reactable in
+  minutes, not tied to a code deploy.
 
-## Cons
+## Cons of this migration strategy
 
-- No auth on any endpoint (including the chaos toggle), no persistence, no real SDKs/retries.
-- Rollout bucketing is per-process — no shared dashboard of "what % is going where."
-- Twilio has no circuit breaker.
-- Sized to demonstrate the pattern, not production-hardened (input validation, retry budgets,
-  structured error responses).
+- **Dual-vendor overhead for the whole window** — cost, support, monitoring, and on-call
+  familiarity are needed for both providers simultaneously until the migration finishes.
+- **The breaker only catches hard failures** — a provider that's "up" but degraded (slower
+  delivery, worse deliverability, different carrier coverage) won't trip it, so quality
+  regressions can go unnoticed while the breaker stays `CLOSED`.
+- **Fallback can mask the real signal** — every Infobip failure is silently absorbed by Twilio; if
+  nobody's watching `sms.fallback.count`, the migration can quietly regress to ~100% Twilio in
+  practice without anyone noticing.
+- **Coarse targeting** — hash bucketing shifts a random percentage of numbers, not a specific
+  segment (one region, one customer tier) without extra logic.
+- **No auto-promotion** — nothing raises the percentage automatically as Infobip proves itself; a
+  human has to keep watching and turning the dial.
+- **The safety net has no safety net** — Twilio (the fallback target) has no circuit breaker of
+  its own, so a Twilio outage during the migration is a single point of failure.
+- **No replay/backfill** — rolling back to 0% doesn't retroactively fix or resend messages that
+  already went out through a misbehaving Infobip during a bad window.
