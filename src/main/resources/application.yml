@@ -1,0 +1,38 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: sms-gateway-migration
+
+migration:
+  infobip:
+    rollout-percentage: 20
+
+twilio:
+  base-url: http://localhost:${server.port}/dummy/twilio
+
+infobip:
+  base-url: http://localhost:${server.port}/dummy/infobip
+
+resilience4j:
+  circuitbreaker:
+    instances:
+      infobipCircuitBreaker:
+        failure-rate-threshold: 50
+        wait-duration-in-open-state: 10s
+        sliding-window-type: COUNT_BASED
+        sliding-window-size: 10
+        minimum-number-of-calls: 5
+        permitted-number-of-calls-in-half-open-state: 3
+        automatic-transition-from-open-to-half-open-enabled: true
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics,prometheus,circuitbreakers
+
+logging:
+  pattern:
+    console: "%d{HH:mm:ss.SSS} [%thread] %-5level %logger{36} - [requestId=%X{requestId:-}] %msg%n"
